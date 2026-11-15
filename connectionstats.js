@@ -26,27 +26,159 @@ module.exports.connectionstats = function (parent) {
     obj.tracker = new obj.activity.Tracker(300);
     obj.perms = new (require(__dirname + '/permissions.js').Permissions)(obj.meshServer);
 
-    obj.registerPluginPermissions = function () {
+    // ------------------------------------------------------------------
+    //  Permissions. MeshCentral's plugin permission system (global > device group > device).
+    //  EVERY default is 'denied': nobody can use the plugin until an administrator grants a
+    //  permission in MeshCentral's permissions dialog. Never register 'inherited' here: MeshCentral
+    //  treats an inherited default as allowed.
+    //    view    the dashboard, the device tab and exports
+    //    manage  settings, imports and the Kimai integration (also needs a MeshCentral administrator)
+    //  Input heartbeats ('beat' / 'observe') are deliberately not gated: they only add to the
+    //  sender's own open session and return nothing.
+    // ------------------------------------------------------------------
+    obj.PERMISSIONS = {
+        view: { title: 'Connection Stats: view', desc: 'View the dashboard, the device tab and exports of connection statistics.', default: 'denied' },
+        manage: { title: 'Connection Stats: manage', desc: 'Change settings, import past sessions and use the Kimai integration. Also requires a MeshCentral administrator account.', default: 'denied' }
+    };
+    obj.ACTION_PERMISSION = {};   // pluginaction -> permission key, for browser actions that return data (none today)
+
+    obj.registerPermissions = function () {
+        if (obj._permsRegistered) return true;
+        var cands = [obj.parent, obj.meshServer && obj.meshServer.pluginHandler];
+        for (var i = 0; i < cands.length; i++) {
+            if (cands[i] != null && typeof cands[i].registerPermissions == 'function') {
+                try { cands[i].registerPermissions('connectionstats', obj.PERMISSIONS); obj._permsRegistered = true; return true; }
+                catch (e) { console.log('CONNSTATS: could not register plugin permissions: ' + (e.message || e)); }
+            }
+        }
+        return false;
+    };
+    obj.registerPluginPermissions = function () { return obj.registerPermissions(); };   // earlier name
+
+    obj.permissionCall = function (user, ctx) {
+        if (typeof obj.getAccessPermissions == 'function') {           // attached to the plugin object
+            obj._permMode = 'plugin object: getAccessPermissions(user, context)';
+            return Promise.resolve(obj.getAccessPermissions(user, ctx));
+        }
+        var hosts = [obj.parent, obj.meshServer && obj.meshServer.pluginHandler];
+        for (var i = 0; i < hosts.length; i++) {
+            var host = hosts[i];
+            if (host == null || typeof host.getAccessPermissions != 'function') continue;
+            var src = ''; try { src = Function.prototype.toString.call(host.getAccessPermissions); } catch (e) { }
+            var m = src.match(/^[^(]*\(\s*([A-Za-z_$][\w$]*)/);
+            var takesName = (m != null) && /^(plugin|pluginname|plugin_name|pluginid|shortname|name|id)$/i.test(m[1]);
+            obj._permMode = takesName ? 'plugin handler: getAccessPermissions(pluginName, user, context)' : 'plugin handler: getAccessPermissions(user, context)';
+            return Promise.resolve(takesName ? host.getAccessPermissions('connectionstats', user, ctx) : host.getAccessPermissions(user, ctx));
+        }
+        return null;                                                    // no permission API in this MeshCentral
+    };
+
+    obj.describePermissionApi = function () {                           // one startup log line
+        if (typeof obj.getAccessPermissions == 'function') return 'getAccessPermissions on the plugin object';
+        var hosts = [obj.parent, obj.meshServer && obj.meshServer.pluginHandler];
+        for (var i = 0; i < hosts.length; i++) {
+            if (hosts[i] != null && typeof hosts[i].getAccessPermissions == 'function') {
+                var src = ''; try { src = Function.prototype.toString.call(hosts[i].getAccessPermissions).split('\n')[0].substring(0, 120); } catch (e) { }
+                return 'getAccessPermissions on the plugin handler: ' + src;
+            }
+        }
+        return 'no getAccessPermissions found';
+    };
+
+    obj._decisionLogged = {};
+    obj.logDecision = function (granted, user, key, ctx, detail) {
         try {
-            if (!obj.meshServer || !obj.meshServer.pluginHandler || typeof obj.meshServer.pluginHandler.registerPermissions != 'function') return;
-            obj.meshServer.pluginHandler.registerPermissions('connectionstats', {
-                view: { title: 'View Connection Stats', desc: 'View connection statistics, exports, and device tabs.', default: 'allowed' },
-                manage: { title: 'Manage Connection Stats', desc: 'Edit settings, import historical data, and trigger backfills.', default: 'denied' }
-            });
+            var k = (granted ? 'g|' : 'd|') + (user && user._id) + '|' + key + '|' + (ctx && (ctx.nodeid || ctx.meshid)), now = Date.now();
+            if (obj._decisionLogged[k] != null && (now - obj._decisionLogged[k]) < (granted ? 300000 : 60000)) return;
+            obj._decisionLogged[k] = now;
+            console.log('CONNSTATS: permission "' + key + '" ' + (granted ? 'granted to ' : 'refused for ') + (user && (user.name || user._id)) +
+                ' (siteadmin=' + (user && user.siteadmin) + ') on ' + ((ctx && (ctx.nodeid || ctx.meshid)) || 'all devices') + ' - ' + detail + ' [' + (obj._permMode || 'no API') + ']');
         } catch (e) { }
     };
 
-    obj.hasPluginPermission = function (user, permission, nodeid, meshid) {
-        if (!user) return false;
-        if (obj.isAdmin(user)) return true;
+    // Resolves true / false. Fails closed. `quiet` skips the log line (used while probing several contexts).
+    obj.canUse = function (user, key, ctx, quiet) {
+        ctx = ctx || {};
+        var log = function (g, d) { if (!quiet) obj.logDecision(g, user, key, ctx, d); };
         try {
-            var ph = obj.meshServer && obj.meshServer.pluginHandler;
-            if (ph && typeof ph.checkPluginPermission == 'function') return !!ph.checkPluginPermission(user, 'connectionstats', permission, nodeid, meshid);
-        } catch (e) { }
-        return false;
+            if (user == null) return Promise.resolve(false);
+            var call = obj.permissionCall(user, ctx);
+            if (call == null) {
+                var admin = ((user.siteadmin >>> 0) === 0xFFFFFFFF);
+                log(admin, 'no plugin permission API; only full administrators are allowed');
+                return Promise.resolve(admin);
+            }
+            return call.then(function (has) {
+                var allowed = false, what;
+                if (typeof has == 'function') { var r = has(key); allowed = (r === true); what = 'the permission check returned ' + String(r); }
+                else if (has != null && typeof has == 'object') { var r2 = has[key]; allowed = (r2 === true); what = 'the permission object has ' + key + ' = ' + String(r2); }
+                else what = 'getAccessPermissions returned ' + String(has);
+                log(allowed, what);
+                return allowed;
+            }).catch(function (e) { log(false, 'permission check threw: ' + ((e && e.message) || e)); return false; });
+        } catch (e) { log(false, 'permission check threw: ' + ((e && e.message) || e)); return Promise.resolve(false); }
     };
-    obj.canView = function (user, nodeid, meshid) { return obj.hasPluginPermission(user, 'view', nodeid, meshid); };
-    obj.canManage = function (user, nodeid, meshid) { return obj.hasPluginPermission(user, 'manage', nodeid, meshid); };
+
+    // MeshCentral administrator (any site right), checked on the server for every admin action.
+    obj.isPluginAdminUser = function (user) { try { return (user != null && (user.siteadmin & 0xFFFFFFFF) != 0); } catch (e) { return false; } };
+    obj.isPluginAdmin = function (myparent) { return obj.isPluginAdminUser(myparent && myparent.user); };
+
+    // Where a request points: a device, a device group, or everything.
+    obj.scopeContext = function (q) {
+        var s = (q && typeof q.scope == 'string') ? q.scope : '', n = (q && typeof q.nodeid == 'string') ? q.nodeid : '';
+        if (s.indexOf('node:') == 0 && s.length > 5) return { nodeid: s.substring(5) };
+        if (s.indexOf('mesh:') == 0 && s.length > 5) return { meshid: s.substring(5) };
+        if (n != '') return { nodeid: n };
+        return {};
+    };
+    obj.canView = function (user, nodeid, meshid) { return obj.canUse(user, 'view', { nodeid: nodeid, meshid: meshid }); };
+
+    // 'view' granted globally, or on any device group or directly linked device the user can see. Used
+    // for the page shell and static files, which carry no data; the data endpoints check their own scope.
+    obj.canViewAnywhere = function (user) {
+        if (user == null) return Promise.resolve(false);
+        return obj.canUse(user, 'view', {}).then(function (ok) {
+            if (ok) return true;
+            return obj.perms.visibleScope(user).then(function (vis) {
+                var targets = [];
+                (vis.meshids || []).forEach(function (m) { targets.push({ meshid: m }); });
+                if (user.links) { for (var k in user.links) { if (k.indexOf('node/') == 0) targets.push({ nodeid: k }); } }
+                targets = targets.slice(0, 60);
+                var i = 0, next = function () {
+                    if (i >= targets.length) return Promise.resolve(false);
+                    return obj.canUse(user, 'view', targets[i++], true).then(function (g) { return g ? true : next(); });
+                };
+                return next();
+            }).catch(function () { return false; }).then(function (found) {
+                obj.logDecision(found, user, 'view', { nodeid: '(any device or group)' }, found ? 'granted on a device group or device' : 'not granted anywhere');
+                return found;
+            });
+        });
+    };
+
+    // Admin actions (settings, imports, Kimai): a MeshCentral administrator AND the 'manage' permission.
+    obj.canManageAction = function (user) {
+        if (!obj.isPluginAdminUser(user)) { obj.logDecision(false, user, 'manage', {}, 'not a MeshCentral administrator'); return Promise.resolve(false); }
+        return obj.canUse(user, 'manage', {});
+    };
+    obj.canManage = function (user) { return obj.canManageAction(user); };
+    obj.manageGuard = function (user, run) {
+        return obj.canManageAction(user).then(function (ok) { return ok ? run() : { error: 'Permission denied', status: 403 }; });
+    };
+    obj.viewGuard = function (user, q, run) {
+        return obj.canUse(user, 'view', obj.scopeContext(q)).then(function (ok) { return ok ? run() : { error: 'Permission denied', status: 403 }; });
+    };
+
+    // Answer for the browser: which permissions this user has on this device.
+    obj.sendAccess = function (myparent, command, grandparent) {
+        var ctx = { nodeid: command.nodeid, meshid: command.meshid }, rights = true;
+        try { if (grandparent != null && typeof grandparent.GetNodeRights == 'function') rights = (grandparent.GetNodeRights(myparent.user, command.meshid, command.nodeid) != 0); } catch (e) { }
+        var keys = Object.keys(obj.PERMISSIONS);
+        return Promise.all(keys.map(function (k) { return rights ? obj.canUse(myparent.user, k, ctx) : Promise.resolve(false); })).then(function (r) {
+            var allowed = {}; keys.forEach(function (k, i) { allowed[k] = r[i]; });
+            try { myparent.ws.send(JSON.stringify({ action: 'plugin', plugin: 'connectionstats', method: 'onAccess', nodeid: command.nodeid, allowed: allowed })); } catch (e) { }
+        });
+    };
 
     var PLUGIN_VERSION = (function () { try { return require(__dirname + '/config.json').version; } catch (e) { return '0.0.0'; } })();
 
@@ -69,14 +201,19 @@ module.exports.connectionstats = function (parent) {
         'csKindOf',
         'csActivitySession',
         'csBeat',
-        'csObserve'
+        'csObserve',
+        'elCan',
+        'requestAccess',
+        'recheckAccess',
+        'accessGate',
+        'onAccess'
     ];
 
     // Runs once when the web UI has loaded: keep embedded pages in step with night mode and
     // listen for their size reports.
-    // Browser side: the device tab, toolbar chips and Kimai controls are for site administrators only,
-    // so nothing of that is registered for others. Activity heartbeats are not part of that: they run
-    // for every signed-in user (see onWebUIStartupEnd).
+    // Browser side: the Kimai device controls are for site administrators only. The device tab is shown
+    // to users the permission system allows (see accessGate), and activity heartbeats run for every
+    // signed-in user (see onWebUIStartupEnd).
     obj.csIsAdmin = function () {
         try {
             var s = (typeof userinfo != 'undefined' && userinfo) ? userinfo.siteadmin : null;
@@ -100,8 +237,7 @@ module.exports.connectionstats = function (parent) {
                     // Active time is measured for every signed-in user, not only admins: the server
                     // matches a heartbeat to the sender's own open session by user id.
                     pluginHandler.connectionstats.csActivityInit();
-                    // The tab, its frame and the Kimai controls stay site-admin only.
-                    if (!pluginHandler.connectionstats.csIsAdmin()) return true;
+                    // The device tab is drawn for anyone the permission system allows, so its frame needs these.
                     window.addEventListener('message', function (ev) { pluginHandler.connectionstats.csOnMessage(ev); });
                     window.addEventListener('resize', function () { pluginHandler.connectionstats.csFitFrame(); });
                     var mo = new MutationObserver(function () {
@@ -109,6 +245,8 @@ module.exports.connectionstats = function (parent) {
                         if (f && f.contentWindow) { try { f.contentWindow.postMessage({ cs: 'night', night: pluginHandler.connectionstats.csNight() }, '*'); } catch (e) { } }
                     });
                     mo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+                    // The Kimai device controls stay site-admin only (their requests are also refused by the server).
+                    if (!pluginHandler.connectionstats.csIsAdmin()) return true;
                     pluginHandler.connectionstats.csKimaiInit();
                     return true;
                 } catch (e) { return true; }
@@ -215,7 +353,14 @@ module.exports.connectionstats = function (parent) {
                 if (k != null) pluginHandler.connectionstats.csBeat(k);
             };
             ['mousemove', 'mousedown', 'keydown', 'wheel', 'touchstart', 'paste', 'input', 'drop'].forEach(function (n) { document.addEventListener(n, handler, { capture: true, passive: true }); });
-            setInterval(function () { pluginHandler.connectionstats.csObserve(); }, 5000);
+            setInterval(function () {
+                var ph = pluginHandler.connectionstats;
+                ph.csObserve();
+                try {   // re-check the permission while the tab is on screen (requestAccess throttles itself)
+                    var host = document.getElementById('pluginConnectionStats');
+                    if (host != null && host.offsetParent !== null && typeof currentNode != 'undefined' && currentNode != null) ph.requestAccess();
+                } catch (e) { }
+            }, 5000);
         } catch (e) { }
     };
 
@@ -268,11 +413,55 @@ module.exports.connectionstats = function (parent) {
     obj.onDeviceRefreshEnd = function (nodeid, panel, refresh, event) {
         try {
             if (typeof currentNode == 'undefined' || currentNode == null) return;
-            if (!pluginHandler.connectionstats.csIsAdmin()) return;
+            var ph = pluginHandler.connectionstats;
             pluginHandler.registerPluginTab({ tabId: 'pluginConnectionStats', tabTitle: 'Connection Stats' });
-            pluginHandler.connectionstats.csEnsureTab(currentNode._id);
+            ph.requestAccess();                                      // on every refresh; throttled per device
+            if (!ph.accessGate()) return;                            // notice drawn; nothing is started
+            ph.csEnsureTab(currentNode._id);
             if (window.CSDevice) window.CSDevice.refresh();
         } catch (e) { }
+    };
+
+    // ---- permission handling in the browser (the server enforces; this only shows what is allowed) ----
+    // true only when the server said yes for THIS device
+    obj.elCan = function (key) {
+        var a = pluginHandler.connectionstats.access;
+        return (a != null && typeof currentNode != 'undefined' && currentNode != null && a.nodeid == currentNode._id && a.allowed[key] === true);
+    };
+    // one request per device and 5 s
+    obj.requestAccess = function () {
+        var ph = pluginHandler.connectionstats;
+        if (typeof currentNode == 'undefined' || currentNode == null) return;
+        var now = Date.now(), asked = ph._accessAsked;
+        if (asked != null && asked.nodeid == currentNode._id && (now - asked.t) < 5000) return;
+        ph._accessAsked = { nodeid: currentNode._id, t: now };
+        meshserver.send({ action: 'plugin', plugin: 'connectionstats', pluginaction: 'checkAccess', nodeid: currentNode._id, meshid: currentNode.meshid });
+    };
+    obj.recheckAccess = function () { var ph = pluginHandler.connectionstats; ph._accessAsked = null; ph.access = null; ph.accessGate(); return false; };
+    // true when the tab may be drawn; otherwise draws a notice. The tab needs the 'view' permission.
+    obj.accessGate = function () {
+        var ph = pluginHandler.connectionstats;
+        if (!Q('pluginConnectionStats')) return false;
+        var a = ph.access, known = (a != null && typeof currentNode != 'undefined' && currentNode != null && a.nodeid == currentNode._id);
+        if (known && a.allowed.view === true) { if (Q('plgNotice')) QH('pluginConnectionStats', ''); return true; }
+        var key = known ? 'denied' : 'checking';
+        if (!Q('plgNotice') || Q('plgNotice').getAttribute('data-k') != key) {
+            QH('pluginConnectionStats', '<div id=plgNotice data-k=' + key + ' style="padding:18px 14px;opacity:.85">' +
+                (known ? 'You do not have permission to use this plugin for this device. Ask a MeshCentral administrator to grant it in the permissions dialog. <a href=# onclick="return pluginHandler.connectionstats.recheckAccess()">Check again</a>'
+                       : 'Checking permissions&hellip;') + '</div>');
+        }
+        if (!known) ph.requestAccess();
+        return false;
+    };
+    obj.onAccess = function (server, message) {
+        var ph = pluginHandler.connectionstats, prev = ph.access;
+        ph.access = { nodeid: message.nodeid, allowed: message.allowed || {} };
+        if (typeof currentNode == 'undefined' || currentNode == null || currentNode._id != message.nodeid) return;
+        var same = prev != null && prev.nodeid == ph.access.nodeid && JSON.stringify(prev.allowed) == JSON.stringify(ph.access.allowed);
+        if (same && (Q('csDeviceFrame') || Q('plgNotice'))) return;      // unchanged: leave the tab alone
+        // a permission that is gone ends the live page (its timers and requests); then rebuild what is allowed
+        if (Q('csDeviceFrame')) QH('pluginConnectionStats', '');
+        if (ph.accessGate()) { ph.csEnsureTab(currentNode._id); if (window.CSDevice) window.CSDevice.refresh(); }
     };
 
     // ------------------------------------------------------------------
@@ -331,7 +520,8 @@ module.exports.connectionstats = function (parent) {
     //  Startup
     // ------------------------------------------------------------------
     obj.server_startup = function () {
-        obj.registerPluginPermissions();
+        if (!obj.registerPermissions()) console.log('CONNSTATS: no plugin permission API (registerPermissions); limited to full administrators');
+        else console.log('CONNSTATS: plugin permissions registered; ' + obj.describePermissionApi());
         obj.meshServer.pluginHandler.connectionstats_db = require(__dirname + '/db.js').CreateDB(obj.meshServer);
         obj.db = obj.meshServer.pluginHandler.connectionstats_db;
         obj.pairer = new obj.events.Pairer();
@@ -629,7 +819,7 @@ module.exports.connectionstats = function (parent) {
     // ------------------------------------------------------------------
     //  Messages from the web UI (action: 'plugin', plugin: 'connectionstats')
     // ------------------------------------------------------------------
-    obj.serveraction = function (command, myparent, grandparent) {
+    obj._serveraction = function (command, myparent, grandparent) {
         var user = myparent.user;
         if (user == null || obj.settings == null) return;
         switch (command.pluginaction) {
@@ -649,6 +839,20 @@ module.exports.connectionstats = function (parent) {
             }
             default: break;
         }
+    };
+
+    // Gate in front of the handler above. Agent traffic and ungated actions (the input heartbeats) go
+    // straight through; checkAccess tells the browser what it may do; any action listed in
+    // ACTION_PERMISSION needs that permission on the device.
+    obj.serveraction = function (command, myparent, grandparent) {
+        if (myparent == null || myparent.user == null) return obj._serveraction(command, myparent, grandparent);   // agent traffic
+        if (command.pluginaction == 'checkAccess') { obj.sendAccess(myparent, command, grandparent); return; }
+        var perm = obj.ACTION_PERMISSION[command.pluginaction];
+        if (perm == null) return obj._serveraction(command, myparent, grandparent);
+        obj.canUse(myparent.user, perm, { nodeid: command.nodeid, meshid: command.meshid }).then(function (ok) {
+            if (ok) { try { obj._serveraction(command, myparent, grandparent); } catch (e) { console.log('CONNSTATS: serveraction error: ', e); } return; }
+            obj.sendAccess(myparent, command, grandparent);                           // refused: the tab learns it has no access
+        });
     };
 
     var FULLRIGHTS = 0xFFFFFFFF;
@@ -684,8 +888,7 @@ module.exports.connectionstats = function (parent) {
 
     // the oldest session the user may see under the current scope, types and users: the "All"
     // preset starts there
-    obj.apiRange = function (user, q) {
-        if (!obj.canView(user)) return Promise.resolve({ error: 'Permission denied', status: 403 });
+    obj._apiRange = function (user, q) {
         var p = obj.parseQuery(q);
         p.start = 0; p.end = Date.now();
         return obj.perms.filterFor(user, p).then(function (f) {
@@ -694,8 +897,7 @@ module.exports.connectionstats = function (parent) {
         });
     };
 
-    obj.apiQuery = function (user, q) {
-        if (!obj.canView(user)) return Promise.resolve({ error: 'Permission denied', status: 403 });
+    obj._apiQuery = function (user, q) {
         var p = obj.parseQuery(q);
         return obj.perms.filterFor(user, p).then(function (f) {
             if (f == null) return { error: 'Not allowed to see this scope', status: 403 };
@@ -716,8 +918,7 @@ module.exports.connectionstats = function (parent) {
         });
     };
 
-    obj.apiSessions = function (user, q) {
-        if (!obj.canView(user)) return Promise.resolve({ error: 'Permission denied', status: 403 });
+    obj._apiSessions = function (user, q) {
         var p = obj.parseQuery(q);
         return obj.perms.filterFor(user, p).then(function (f) {
             if (f == null) return { error: 'Not allowed to see this scope', status: 403 };
@@ -758,8 +959,7 @@ module.exports.connectionstats = function (parent) {
     };
 
     // groups, devices and admins the user may pick from
-    obj.apiMeta = function (user) {
-        if (!obj.canView(user)) return Promise.resolve({ error: 'Permission denied', status: 403 });
+    obj._apiMeta = function (user) {
         return obj.perms.visibleScope(user).then(function (vis) {
             var meshes = obj.meshServer.webserver.meshes || {}, groups = [], devices = [], users = [];
             var domain = user.domain || '';
@@ -803,8 +1003,7 @@ module.exports.connectionstats = function (parent) {
 
     // Streams the filtered sessions (or the bucket totals) as CSV or JSON under the same
     // permission check as the page. Sessions are read in pages of 500 so a year never sits in memory.
-    obj.apiExport = function (req, res, user) {
-        if (!obj.canView(user)) { res.status(403).json({ error: 'Permission denied' }); return Promise.resolve(); }
+    obj._apiExport = function (req, res, user) {
         var q = req.query, p = obj.parseQuery(q);
         var format = (q.format == 'json') ? 'json' : 'csv', what = (q.what == 'buckets') ? 'buckets' : 'sessions';
         var meta = { scope: p.scope, scopeName: (typeof q.scopename == 'string') ? q.scopename.substring(0, 60) : null, start: p.start, end: p.end, bucket: p.bucket, tz: p.tz, user: user.name || user._id, version: PLUGIN_VERSION, types: p.types, users: p.userids, guests: p.includeGuests, now: Date.now() };
@@ -843,18 +1042,31 @@ module.exports.connectionstats = function (parent) {
         }).catch(function (e) { console.log('CONNSTATS: export error: ' + (e && e.stack ? e.stack : e)); try { res.end(); } catch (e2) { } });
     };
 
+    // Permission gates in front of every data endpoint: 'view' at the level asked for (device, device
+    // group or all devices), on top of the MeshCentral rights applied in permissions.js.
+    obj.apiRange = function (user, q) { return obj.viewGuard(user, q, function () { return obj._apiRange(user, q); }); };
+    obj.apiQuery = function (user, q) { return obj.viewGuard(user, q, function () { return obj._apiQuery(user, q); }); };
+    obj.apiSessions = function (user, q) { return obj.viewGuard(user, q, function () { return obj._apiSessions(user, q); }); };
+    obj.apiMeta = function (user) { return obj.canViewAnywhere(user).then(function (ok) { return ok ? obj._apiMeta(user) : { error: 'Permission denied', status: 403 }; }); };
+    obj.apiExport = function (req, res, user) {
+        return obj.canUse(user, 'view', obj.scopeContext(req.query)).then(function (ok) {
+            if (!ok) { res.status(403).json({ error: 'Permission denied' }); return; }
+            return obj._apiExport(req, res, user);
+        });
+    };
+
     obj.handleApi = function (req, res, user) {
         var api = String(req.query.api);
         if (api == 'export') { obj.apiExport(req, res, user); return; }
         var work;
         if (api == 'kimai') work = obj.kimai.info(user);
-        else if (api == 'kimai-device') work = obj.kimai.device.state(user, req.query.nodeid);
+        else if (api == 'kimai-device') work = obj.viewGuard(user, req.query, function () { return obj.kimai.device.state(user, req.query.nodeid); });
         else if (api == 'kimai-destinations') work = obj.kimai.destinations(user, req.query.kind, req.query.parent);
         else if (api == 'query') work = obj.apiQuery(user, req.query);
-        else if (api == 'settings') work = Promise.resolve(obj.canManage(user) ? { settings: obj.settings, backfill: obj.backfillInfo(), types: obj.events.TYPES, version: PLUGIN_VERSION } : { error: 'Permission denied', status: 403 });
-        else if (api == 'backfill') work = Promise.resolve(obj.canManage(user) ? obj.backfillInfo() : { error: 'Permission denied', status: 403 });
-        else if (api == 'restore') work = Promise.resolve(obj.canManage(user) ? obj.restoreInfo() : { error: 'Permission denied', status: 403 });
-        else if (api == 'backups') work = obj.canManage(user) ? obj.listBackups() : Promise.resolve({ error: 'Permission denied', status: 403 });
+        else if (api == 'settings') work = obj.manageGuard(user, function () { return { settings: obj.settings, backfill: obj.backfillInfo(), types: obj.events.TYPES, version: PLUGIN_VERSION }; });
+        else if (api == 'backfill') work = obj.manageGuard(user, function () { return obj.backfillInfo(); });
+        else if (api == 'restore') work = obj.manageGuard(user, function () { return obj.restoreInfo(); });
+        else if (api == 'backups') work = obj.manageGuard(user, function () { return obj.listBackups(); });
         else if (api == 'sessions') work = obj.apiSessions(user, req.query);
         else if (api == 'seq') work = Promise.resolve({ seq: obj.seq });
         else if (api == 'meta') work = obj.apiMeta(user);
@@ -894,31 +1106,42 @@ module.exports.connectionstats = function (parent) {
     var pageCache = null;
     obj.handleAdminReq = function (req, res, user) {
         if (obj.db == null) { res.status(503).send('Connection Stats is still starting'); return; }
-        if (!obj.isAdmin(user) && !obj.canView(user)) { res.status(403).send('Permission denied'); return; }
-        if (req.query.api != null) { obj.handleApi(req, res, user); return; }
-        if (req.query.file != null) { obj.serveFile(req, res); return; }
-        var boot = { view: 'full', night: (req.query.night == '1'), nightExplicit: (req.query.night == '1' || req.query.night == '0'), version: PLUGIN_VERSION, user: user._id, isAdmin: obj.isAdmin(user) };
-        if (req.query.view == 'device' && typeof req.query.nodeid == 'string' && req.query.nodeid.length < 300) {
-            boot.view = 'device'; boot.scope = 'node:' + req.query.nodeid;
-        } else if (typeof req.query.scope == 'string' && req.query.scope.length < 300) {
-            boot.scope = req.query.scope;
-        }
-        if (req.query.view == 'settings') boot.view = 'settings';
-        if (req.query.view == 'kimai') boot.view = 'kimai';
-        try {
-            if (pageCache == null || obj.meshServer.args.debug) pageCache = require('fs').readFileSync(require('path').join(__dirname, 'views', 'admin.handlebars')).toString();
-            var html = pageCache.replace('{{{bootJson}}}', JSON.stringify(boot).replace(/</g, '\\u003c'));
-            html = html.replace(/\{\{\{assetVersion\}\}\}/g, encodeURIComponent(PLUGIN_VERSION));
-            res.set('Cache-Control', 'no-store');
-            res.set('Content-Type', 'text/html; charset=utf-8');
-            res.set('Cache-Control', 'no-store');
-            res.send(html);
-        } catch (e) { res.status(500).send('Connection Stats page could not be rendered'); }
+        var api = (req.query.api != null) ? String(req.query.api) : null, ctx = obj.scopeContext(req.query);
+        var adminOnly = (req.query.view == 'settings' || req.query.view == 'kimai' || ['settings', 'backfill', 'restore', 'backups'].indexOf(api) >= 0);
+        var allowed = adminOnly ? obj.canManageAction(user) : ((ctx.nodeid || ctx.meshid) ? obj.canUse(user, 'view', ctx) : obj.canViewAnywhere(user));
+        allowed.then(function (ok) {
+            if (!ok) { res.status(403).send('Permission denied'); return; }
+            if (req.query.api != null) { obj.handleApi(req, res, user); return; }
+            if (req.query.file != null) { obj.serveFile(req, res); return; }
+            var boot = { view: 'full', night: (req.query.night == '1'), nightExplicit: (req.query.night == '1' || req.query.night == '0'), version: PLUGIN_VERSION, user: user._id, isAdmin: obj.isAdmin(user) };
+            if (req.query.view == 'device' && typeof req.query.nodeid == 'string' && req.query.nodeid.length < 300) {
+                boot.view = 'device'; boot.scope = 'node:' + req.query.nodeid;
+            } else if (typeof req.query.scope == 'string' && req.query.scope.length < 300) {
+                boot.scope = req.query.scope;
+            }
+            if (req.query.view == 'settings') boot.view = 'settings';
+            if (req.query.view == 'kimai') boot.view = 'kimai';
+            try {
+                if (pageCache == null || obj.meshServer.args.debug) pageCache = require('fs').readFileSync(require('path').join(__dirname, 'views', 'admin.handlebars')).toString();
+                var html = pageCache.replace('{{{bootJson}}}', JSON.stringify(boot).replace(/</g, '\\u003c'));
+                html = html.replace(/\{\{\{assetVersion\}\}\}/g, encodeURIComponent(PLUGIN_VERSION));
+                res.set('Cache-Control', 'no-store');
+                res.set('Content-Type', 'text/html; charset=utf-8');
+                res.set('Cache-Control', 'no-store');
+                res.send(html);
+            } catch (e) { res.status(500).send('Connection Stats page could not be rendered'); }
+        }).catch(function (e) { console.log('CONNSTATS: admin request error: ' + ((e && e.stack) || e)); try { res.status(500).send('Connection Stats request failed'); } catch (e2) { } });
     };
 
-    // Settings and backfill changes come as form posts from the settings page. Site admins only.
+    // Settings and backfill changes come as form posts from the settings page. A MeshCentral
+    // administrator holding the 'manage' permission only (checked here, before anything is read or changed).
     obj.handleAdminPostReq = function (req, res, user) {
-        if (!obj.isAdmin(user) && !obj.canManage(user)) { res.sendStatus(403); return; }
+        obj.canManageAction(user).then(function (ok) {
+            if (!ok) { res.sendStatus(403); return; }
+            obj._handleAdminPostReq(req, res, user);
+        }).catch(function (e) { console.log('CONNSTATS: admin post error: ' + ((e && e.stack) || e)); try { res.sendStatus(500); } catch (e2) { } });
+    };
+    obj._handleAdminPostReq = function (req, res, user) {
         if (req.body && req.body.action === 'kimai') {
             res.set('Cache-Control', 'no-store');
             if (!user || !obj.kimai || req.body.csrf !== obj.kimai.nonce(user)) { res.status(403).json({ error: 'Invalid request token; reload the Kimai page' }); return; }
@@ -927,7 +1150,6 @@ module.exports.connectionstats = function (parent) {
             obj.kimai.action(user, data).then(function (r) { res.json(r); }, function (e) { res.status(400).json({ error: e.message }); });
             return;
         }
-        if (!obj.isAdmin(user) && !obj.canManage(user)) { res.sendStatus(401); return; }
         if (obj.db == null) { res.status(503).json({ ok: false, error: 'Connection Stats is still starting' }); return; }
         if (/^multipart\/form-data/i.test(String(req.headers['content-type'] || ''))) { obj.handleUpload(req, res); return; }
         if (req.body == null) { res.status(400).json({ ok: false, error: 'No form data' }); return; }

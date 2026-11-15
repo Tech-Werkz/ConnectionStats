@@ -138,6 +138,14 @@ shown, nothing is trimmed from stored sessions.
   one heartbeat every 30 s, sent as
   `{action:'plugin', plugin:'connectionstats', pluginaction:'beat', nodeid, kind}`.
   Only "still active" is sent, never the input.
+- Client start-up (1.0.2): MeshCentral runs `onWebUIStartupEnd` on page load,
+  before the websocket delivers `userinfo`, so the admin check cannot be made
+  there. The hook waits for `userinfo`, decides once, and only then installs
+  the listeners and the 5 s observe timer. Runs for every signed-in user (the
+  server matches a heartbeat to the sender's own session by user id); the tab
+  and Kimai controls stay site-admin only. Every function
+  in `obj.exports` is serialised with `.toString()`, so none may call a
+  helper defined outside it.
 - Server: heartbeats stored as `{sid, t}` next to the open session. On close,
   active seconds = union of `[t, t + idleThreshold]` windows clipped to the
   session, folded into the session's `active` field. Default idle threshold
@@ -204,10 +212,22 @@ accounting behavior, recovery, and test instructions. This supersedes the origin
   reuses it; `plugin_connectionstats` collection on MongoDB, selected by
   `db.databaseType` (EventLog / ScriptTask pattern).
 
-Permissions: site admins see everything. Others see devices where
+Visibility: site admins see everything. Others see devices where
 `GetNodeRights` grants a remote-control right and only their own sessions
-unless they may manage users. Enforced in `serveraction` and the export
-route; the client only hides controls.
+unless they may manage users (`permissions.js`).
+
+Access (1.1.0): MeshCentral's plugin permission system, every default
+`denied`. Keys `view` (dashboard, device tab, exports) and `manage` (settings,
+imports, Kimai; also needs a MeshCentral administrator). Data passes through
+the plugin's HTTP handlers, so those are the enforcement points, with a thin
+`serveraction` gate in front of `_serveraction` for browser actions. The
+decision is `canUse(user, key, {nodeid, meshid})`, which finds the call shape
+of `getAccessPermissions` (plugin name first on 1.3.1), accepts a checker or an
+object, fails closed and logs each decision. The page shell and static files use
+"view anywhere" (global, or any visible group or linked device); data endpoints
+check the scope they are asked for. Input heartbeats are ungated by design.
+The client asks `checkAccess` per device, re-checks every ~5 s while the tab is
+open, and only hides or stops things; it never grants.
 
 ## 6. Implementation recommendations
 

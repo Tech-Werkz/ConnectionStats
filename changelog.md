@@ -1,3 +1,14 @@
+## 1.1.0 — 2026-11-15
+
+**Breaking change: every permission now defaults to denied.** After updating, nobody can use Connection Stats until a MeshCentral administrator grants a permission in MeshCentral's permissions dialog (global, device group or device). Existing users must be granted access, including administrators unless MeshCentral itself treats full administrators as always allowed; the server log shows which (see the readme).
+
+- Access is controlled with MeshCentral's plugin permission system. Two permissions: **view** (dashboard, device tab, exports; it was previously allowed by default) and **manage** (settings, imports, Kimai). The most specific level wins: device, then device group, then global, then the default (denied).
+- The server checks the permission on every request that returns data: dashboard queries, session lists, exports, the device tab page and its files. Settings, imports and Kimai also require a MeshCentral administrator account. Any error or missing permission API means denied.
+- The device tab asks the server what it may do before it draws or starts anything. Without permission it shows a short notice with a "Check again" link. Permissions are re-checked while the tab is open, so a grant or a revoke takes effect without reloading the page, and a revoked user's live page is closed.
+- Input heartbeats for active time are not gated: they only add to the sender's own open session and return nothing.
+- Every permission decision is logged (user, siteadmin value, permission, device, result and the call shape used), and the permission API found at startup is logged once.
+- Frame sizing and theme listeners now run for every user, since non-administrators with the view permission can open the device tab.
+
 ## 1.0.2 — 2026-11-08
 
 - Fix active time showing "no data" for every new Desktop, Terminal and Files session. The browser-side heartbeat setup ran before MeshCentral had delivered the signed-in user's details, concluded the user was not a site admin, and never started. It now waits for the user details, then starts.

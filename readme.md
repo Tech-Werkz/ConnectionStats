@@ -11,13 +11,13 @@ How long you were remoted into each device, split by Desktop, Terminal, Files an
 | My Server > Plugins > Connection Stats | The full dashboard: scope (all devices, a group, a device), connection type chips, admin filter, period presets from today to everything ever recorded and a custom range, granularity by hour, day, week or month, comparison with the previous period, totals, the time chart, share by type, top devices or groups, a weekday-by-hour punchcard coloured by type that filters the list, a calendar heatmap for long ranges, a per-device timeline for a single day, and a paged session list. |
 | Device page > Plugins > Connection Stats | The same dashboard scoped to that device. |
 | Export menu | Sessions as CSV or JSON, totals per bucket as CSV, the chart as PNG, print or save as PDF, copy a link to the current view. |
-| Settings (site admins) | Retention, minimum session length, which types to record, active-time measurement, import of past sessions from MeshCentral's event log, import from MeshCentral backups. |
+| Settings (administrators with the Manage permission) | Retention, minimum session length, which types to record, active-time measurement, import of past sessions from MeshCentral's event log, import from MeshCentral backups. |
 
 ![Twelve months for a group](https://raw.githubusercontent.com/v3DJG6GL/MeshCentral-ConnectionStats/master/docs/year.png)
 
 ### Two measures
 
-**Connected time** is how long the session was open. **Active time** is how long you were giving input in the Desktop, Terminal or Files view, measured in the browser and reported as "still active" heartbeats, never the input itself. Both are shown; nothing is trimmed from the stored session. A Desktop, Terminal or Files session from another client, such as MeshCentral Router or MeshCentral Assistant, cannot be observed and shows "no data"; the other types show a dash because no input is measured for them. The totals row tells you how much of the connected time had input data.
+**Connected time** is how long the session was open. **Active time** is how long you were giving input in the Desktop, Terminal or Files view, measured in the browser and reported as "still active" heartbeats, never the input itself. Both are shown; nothing is trimmed from the stored session. A Desktop, Terminal or Files session from another client, such as MeshCentral Router or MeshCentral Assistant, cannot be observed and shows "no data"; the other types show a dash because no input is measured for them. The totals row tells you how much of the connected time had input data. Heartbeats are sent from the signed-in user's own browser while MeshCentral is open, so any user's sessions are measured; guest sessions opened through a share link cannot be, and show "no data". Sessions recorded before 1.0.2 that show "no data" stay that way.
 
 The dashboard is live: new and ended sessions appear within about ten seconds while the page is open, and ongoing sessions keep counting.
 
@@ -62,7 +62,30 @@ Files are recognised by their content, so the same files work outside a zip. A p
 
 ## Permissions
 
-Site administrators see every device and every admin. Everyone else sees the device groups and devices they hold rights on, and only their own sessions unless they have the "manage users" right. The check happens on the server for every query and export.
+**Nobody can use Connection Stats until an administrator grants a permission. The default for every permission is denied.** Grant them in MeshCentral's permissions dialog for this plugin, at global level, per device group or per device. The most specific level wins: device, then device group, then global, then the default. A value of "inherited" falls through to the next level.
+
+| Permission | What it allows |
+| --- | --- |
+| View | The dashboard, the device tab and exports. |
+| Manage | Settings, imports from events and backups, and the Kimai integration. Also requires a MeshCentral administrator account; the permission alone is not enough. |
+
+What a user sees once allowed is still limited by their MeshCentral rights: site administrators see every device and every admin; everyone else sees the device groups and devices they hold rights on, and only their own sessions unless they have the "manage users" right.
+
+**After updating:** restart MeshCentral and hard-refresh every browser (Ctrl+F5); a cached tab from an older version has no permission checks. Then grant View (and Manage for those who administer the plugin). If MeshCentral's permissions dialog was saved before this version, check that View shows a default of denied there: a default saved in MeshCentral's database is used instead of the one the plugin registers.
+
+**How it is enforced**
+
+- The server checks the permission on every request that returns data (dashboard queries, session lists, exports, the device tab page, its files), and on every settings, import and Kimai action. Any error, missing permission API or unexpected answer means denied. If MeshCentral has no permission API at all, only full administrators are allowed.
+- The device tab asks the server what it may do before it draws or starts anything, shows a short notice when denied, and re-checks about every 5 seconds while open. A grant or a revoke takes effect without a page reload, and a revoked user's live page is closed.
+- Every decision is written to the server log, once per user, permission and device per minute (grants every five minutes), with the user's siteadmin value. The permission API found is logged once at startup, for example `CONNSTATS: plugin permissions registered; getAccessPermissions on the plugin handler: ...`.
+
+**What cannot be enforced**
+
+- A device-level "denied" is applied to that device's own tab and requests. Sessions of that device still count in a device group or all-devices total for someone allowed at that level, because totals are authorised at the level asked, not session by session.
+- Input heartbeats (active time) are not gated. They only add to the sender's own open session and return nothing.
+- The Kimai device controls load only for site administrators and their requests are refused by the server without the permissions above, but controls already loaded in an open page keep showing until the page is reloaded.
+- Full administrators: whether MeshCentral treats them as always allowed is not assumed. The log line for each decision shows the user's siteadmin value and what the permission check returned.
+- MeshCentral issue #8307: on MeshCentral 1.3.1 with MySQL, `parent.db.getPluginPermissions is not a function` can stop saved permissions from loading. It appears in the console or `meshcentral-data/mesherrors.txt` and is a MeshCentral bug that a plugin cannot fix.
 
 ## Supported web UIs
 
