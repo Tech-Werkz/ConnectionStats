@@ -2,6 +2,7 @@
   "name": "Connection Stats",
   "shortName": "connectionstats",
   "version": "1.1.0",
+  "author": "v3DJG6GL; Enhanced by Tech-Werkz",
   "description": "How long you were remoted into each device, split by Desktop, Terminal, Files and other connection types, per device or device group, at any zoom from an hour to a year. Everything on screen is exportable.",
   "hasAdminPanel": true,
   "homepage": "https://github.com/Tech-Werkz/ConnectionStats",
@@ -12,5 +13,5 @@
     "type": "git",
     "url": "https://github.com/Tech-Werkz/ConnectionStats.git"
   },
-  "meshCentralCompat": ">=1.1.0"
+  "meshCentralCompat": ">=1.3.0"
 }
