@@ -20,6 +20,10 @@ const readline = require('readline');
 const ARCHIVE_MAGIC = 0x8199e26d;   // mongodump archive, little endian
 const TERMINATOR = 0xffffffff;
 
+// Limits that protect the server from a hostile or damaged file. Exported so tests can lower them.
+// A JSON array file is read whole; JSON lines (a NeDB datafile or mongoexport) stream and have no limit.
+const LIMITS = { jsonArrayBytes: 256 * 1024 * 1024 };
+
 // Resolve a module from the plugin folder first, then from MeshCentral's own tree.
 function loadModule(names) {
     var lastErr = null;
@@ -84,7 +88,7 @@ function readLines(stream, onLine) {
     return new Promise(function (resolve, reject) {
         var rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
         var failed = false;
-        rl.on('line', function (l) { if (failed) return; try { onLine(l); } catch (e) { failed = true; reject(e); rl.close(); } });
+        rl.on('line', function (l) { if (failed) return; try { onLine(l); } catch (e) { failed = true; reject(e); rl.close(); try { stream.destroy(); } catch (x) { } } });
         rl.on('close', function () { if (!failed) resolve(); });
         stream.on('error', function (e) { failed = true; reject(e); });
     });
@@ -107,10 +111,22 @@ function readJsonLines(stream, onDoc) {
 // mongoexport --jsonArray: the whole file is one array. Read it in full.
 function readJsonArray(stream, onDoc) {
     return new Promise(function (resolve, reject) {
-        var chunks = [];
-        stream.on('data', function (c) { chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c), 'utf8')); });
-        stream.on('error', reject);
+        var chunks = [], total = 0, failed = false;
+        stream.on('data', function (c) {
+            if (failed) return;
+            var b = Buffer.isBuffer(c) ? c : Buffer.from(String(c), 'utf8');
+            total += b.length;
+            if (total > LIMITS.jsonArrayBytes) {
+                failed = true; chunks = [];
+                try { stream.destroy(); } catch (e) { }
+                reject(new Error('The JSON array file is too large to read in one piece (over ' + Math.round(LIMITS.jsonArrayBytes / 1048576) + ' MB). Export it as JSON lines instead.'));
+                return;
+            }
+            chunks.push(b);
+        });
+        stream.on('error', function (e) { if (!failed) { failed = true; reject(e); } });
         stream.on('end', function () {
+            if (failed) return;
             var arr;
             try { arr = JSON.parse(Buffer.concat(chunks).toString('utf8').replace(/^﻿/, '')); } catch (e) { reject(new Error('The JSON file could not be parsed: ' + e.message)); return; }
             if (!Array.isArray(arr)) { reject(new Error('The JSON file is not an array of events')); return; }
@@ -271,12 +287,13 @@ function readSqliteFile(file, onDoc) {
     try { ns = require('node:sqlite'); } catch (e) { }
     if (ns == null) return Promise.reject(new Error('No SQLite driver available to read this file'));
     return new Promise(function (resolve, reject) {
+        var db = null;
         try {
-            var db = new ns.DatabaseSync(file, { readOnly: true });
+            db = new ns.DatabaseSync(file, { readOnly: true });
             var st = db.prepare(sql);
             for (var row of st.iterate()) emit(row);
             db.close(); resolve();
-        } catch (e) { reject(e); }
+        } catch (e) { try { if (db) db.close(); } catch (x) { } reject(e); }
     });
     function emit(row) {
         var d = row.doc; if (typeof d == 'string') { try { d = JSON.parse(d); } catch (e) { return; } }
@@ -322,8 +339,9 @@ function sniffStream(stream, n) {
     });
 }
 
+// A name nobody can guess. The caller must create the file exclusively and privately (see the sqlite branch).
 function tempFile(suffix) {
-    return path.join(os.tmpdir(), 'connstats-' + process.pid + '-' + Date.now() + '-' + Math.floor(Math.random() * 1e6) + suffix);
+    return path.join(os.tmpdir(), 'connstats-' + process.pid + '-' + require('crypto').randomBytes(12).toString('hex') + suffix);
 }
 
 // Import one stream of a known kind. `st` gets progress; `onDoc` receives raw documents.
@@ -359,13 +377,19 @@ function importStream(kind, stream, name, onDoc, st) {
     }
     if (kind == 'sqlite') {
         // needs a file on disk
-        var tmp = tempFile('.sqlite');
+        var tmp = tempFile('.sqlite'), w = null, created = false;
         return new Promise(function (resolve, reject) {
-            var w = fs.createWriteStream(tmp);
+            // 'wx': create it, and fail if anything is already there (a planted file or symlink is never followed);
+            // 0600: the copy holds a whole backup and must not be readable by other accounts
+            w = fs.createWriteStream(tmp, { flags: 'wx', mode: 0o600 });
+            w.on('open', function () { created = true; });
             stream.pipe(w);
             w.on('finish', resolve); w.on('error', reject); stream.on('error', reject);
         }).then(function () { return readSqliteFile(tmp, onDoc); })
-        .finally(function () { try { fs.unlinkSync(tmp); } catch (e) { } });
+        .finally(function () {
+            try { if (w) w.destroy(); } catch (e) { }              // Windows cannot delete a file that is still open
+            if (created) { try { fs.unlinkSync(tmp); } catch (e) { } }   // only remove what this import created
+        });
     }
     if (kind == 'zip') return Promise.reject(new Error('A zip inside a zip is not supported'));
     return Promise.reject(new Error('Unrecognised file format' + (name ? ' (' + name + ')' : '')));
@@ -390,7 +414,8 @@ function importZip(file, onDoc, st) {
         yauzl.open(file, { lazyEntries: true, autoClose: true }, function (err, zip) {
             if (err) { reject(new Error('Could not open the zip file: ' + err.message)); return; }
             var used = 0, encrypted = 0;
-            zip.on('error', reject);
+            var bail = function (e) { try { zip.close(); } catch (x) { } reject(e); };   // do not leave the zip file open after a failure
+            zip.on('error', bail);
             zip.on('end', function () {
                 if (used == 0) {
                     if (encrypted > 0) reject(new Error('The backup is password protected. Unzip it with the password first, then import the events file or database dump from inside it.'));
@@ -401,12 +426,12 @@ function importZip(file, onDoc, st) {
                 if (/\/$/.test(entry.fileName) || !zipEntryWanted(entry.fileName)) { zip.readEntry(); return; }
                 if (entry.isEncrypted()) { encrypted++; zip.readEntry(); return; }
                 zip.openReadStream(entry, function (e2, rs) {
-                    if (e2) { reject(e2); return; }
+                    if (e2) { bail(e2); return; }
                     st.file = entry.fileName; st.files = (st.files || 0) + 1;
                     sniffStream(rs, 4096).then(function (r) {
                         var kind = sniff(r.head);
                         return importStream(kind, r.stream, entry.fileName, onDoc, st);
-                    }).then(function () { used++; zip.readEntry(); }, function (e3) { reject(new Error(entry.fileName + ': ' + e3.message)); });
+                    }).then(function () { used++; zip.readEntry(); }, function (e3) { try { rs.destroy(); } catch (x) { } bail(new Error(entry.fileName + ': ' + e3.message)); });
                 });
             });
             zip.readEntry();
@@ -424,12 +449,20 @@ function readFile(file, want, onEvent, st, onRecord) {
         var kind = sniff(head);
         if (kind == 'zip') return importZip(file, onDoc, st);
         if (kind == 'sqlite') return readSqliteFile(file, onDoc);
-        return importStream(kind, fs.createReadStream(file), path.basename(file), onDoc, st);
+        // An import can fail before the stream is ever read (an unrecognised format, a missing module), and
+        // the caller may then delete an uploaded file at once. A stream that has not opened yet would report
+        // that as an unhandled 'error' event and stop the server, so the stream always has a listener, and
+        // it is released, and its handle closed (Windows cannot delete an open file), before this resolves.
+        var rs = fs.createReadStream(file), closed = false;
+        rs.on('error', function () { });   // the readers listen too: this only guarantees there is always one
+        rs.on('close', function () { closed = true; });
+        var release = function () { return closed ? null : new Promise(function (resolve) { rs.once('close', resolve); rs.destroy(); }); };
+        return importStream(kind, rs, path.basename(file), onDoc, st).then(function (r) { return Promise.resolve(release()).then(function () { return r; }); }, function (e) { return Promise.resolve(release()).then(function () { throw e; }); });
     });
 }
 
 module.exports = {
     readFile: readFile, sniff: sniff, normTime: normTime, relayEvent: relayEvent, zipEntryWanted: zipEntryWanted,
     readers: { jsonLines: readJsonLines, jsonArray: readJsonArray, mysqlDump: readMysqlDump, pgDump: readPgDump, mongoArchive: readMongoArchive, sqliteFile: readSqliteFile },
-    importStream: importStream, tempFile: tempFile
+    importStream: importStream, tempFile: tempFile, limits: LIMITS
 };

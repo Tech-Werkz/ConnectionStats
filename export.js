@@ -14,11 +14,15 @@ const ag = require(__dirname + '/aggregate.js');
 const SESSION_COLUMNS = ['start', 'end', 'duration_seconds', 'active_seconds', 'type', 'device', 'device_id', 'group', 'group_id', 'admin', 'admin_id', 'guest', 'bytes_in', 'bytes_out', 'remote_ip', 'ongoing', 'truncated', 'source'];
 const BUCKET_COLUMNS = ['bucket_start', 'bucket_end', 'type', 'seconds'];
 
-// RFC 4180: quote when needed, double the quotes, keep newlines inside quotes
+// RFC 4180: quote when needed, double the quotes, keep newlines inside quotes. Text that starts with
+// = + - @ (or a tab or carriage return) would be run as a formula when the file is opened in a
+// spreadsheet, and device, admin and guest names are not under the plugin's control, so such text is
+// prefixed with a single quote. Numbers and booleans are not touched.
 function csvField(v) {
     if (v == null) return '';
     if (typeof v == 'boolean') return v ? 'true' : 'false';
     var s = String(v);
+    if (typeof v == 'string' && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
     if (/[",\r\n]/.test(s) || /^\s|\s$/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
     return s;
 }

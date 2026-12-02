@@ -36,11 +36,8 @@
         if (themeMedia.addEventListener) themeMedia.addEventListener('change', themeChanged);
         else if (themeMedia.addListener) themeMedia.addListener(themeChanged);
     }
-    window.addEventListener('message', function (ev) { var d = ev.data; if (d && d.cs == 'night') setNight(d.night); });
+    window.addEventListener('message', function (ev) { var d = ev.data; if (ev.origin === location.origin && ev.source === window.parent && d && d.cs == 'night') setNight(d.night); });
 
-    // Shared with the personal Kimai preview, which does not initialize the dashboard.
-    window.CS_FORMAT_DURATION = fmtDur;
-    if (BOOT.view === 'kimai') return;
     var API = 'pluginadmin.ashx?pin=connectionstats';
     var COMPACT = (BOOT.view == 'device');
     var TYPES = [
@@ -534,7 +531,6 @@
         var noCmp = (S.preset == 'all');
         h += '<button class="cs-btn' + (S.compare && !noCmp ? ' on' : '') + '" data-compare aria-pressed="' + (S.compare && !noCmp) + '"' + (noCmp ? ' disabled title="There is nothing before the oldest session to compare with"' : '') + '>Compare</button>';
         h += '<span class="cs-menu-wrap"><button class="cs-btn primary" data-act="menu" aria-haspopup="true" aria-expanded="' + MENU + '">Export</button>' + (MENU ? exportMenu() : '') + '</span>';
-        if (!COMPACT && !(META && META.kimaiEnabled === false)) h += '<a class="cs-btn" href="' + API + '&view=kimai">Kimai</a>';
         if (BOOT.isAdmin && !COMPACT) h += '<a class="cs-btn" href="' + API + '&view=settings" title="Retention, recorded types, active time, import">Settings</a>';
         h += '</span></div>';
         return h;
@@ -608,11 +604,11 @@
     function uploadBackup(file) {
         var fd = new FormData(); fd.append('file', file, file.name);
         RSMSG = 'Uploading ' + file.name + ' (' + fmtBytes(file.size) + ')'; render();
-        return fetch(API, { method: 'POST', credentials: 'same-origin', body: fd })
+        return fetch(API, { method: 'POST', credentials: 'same-origin', headers: { 'X-CS-CSRF': BOOT.csrf || '' }, body: fd })
         .then(function (r) { return r.json().then(function (j) { if (!r.ok || j.ok === false) throw new Error(j.error || ('Upload failed (' + r.status + ')')); return j; }); });
     }
     function postForm(fields) {
-        return fetch(API, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: qs(fields) })
+        return fetch(API, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-CS-CSRF': BOOT.csrf || '' }, body: qs(fields) })
         .then(function (r) { return r.json().then(function (j) { if (!r.ok || j.ok === false) throw new Error(j.error || ('Request failed (' + r.status + ')')); return j; }); });
     }
     function loadSettings() {
@@ -629,7 +625,7 @@
         postForm({ action: 'settings', settings: JSON.stringify(st) }).then(function (j) { SET.settings = j.settings; SETMSG = 'Saved.'; render(); }).catch(function (e) { SETMSG = e.message; render(); });
     }
     function exportMenu() {
-        return '<div class="cs-menu" role="menu">' + (META && META.kimaiEnabled === false ? '' : '<a class="cs-btn" href="' + API + '&view=kimai#' + qs(queryParams()) + '">Send to Kimai</a>') + (window.CS_EXPORT_ITEMS ? window.CS_EXPORT_ITEMS() : '') +
+        return '<div class="cs-menu" role="menu">' + (window.CS_EXPORT_ITEMS ? window.CS_EXPORT_ITEMS() : '') +
             '<button role="menuitem" data-act="print">Print or save as PDF<small>Whole page, print layout</small></button>' +
             '<hr><button role="menuitem" data-act="copylink">Copy link to this view</button></div>';
     }
@@ -682,7 +678,7 @@
     function reportHeight() {
         if (window.parent === window) return;
         // measure the content, not the viewport: the viewport is whatever height the parent gave the iframe
-        try { window.parent.postMessage({ cs: 'height', h: root.offsetHeight + 16 }, '*'); } catch (e) { }
+        try { window.parent.postMessage({ cs: 'height', h: root.offsetHeight + 16 }, location.origin); } catch (e) { }
     }
     window.addEventListener('resize', reportHeight);
     // On My Server > Plugins, MeshCentral gives its plugin iframe a fixed height that leaves a

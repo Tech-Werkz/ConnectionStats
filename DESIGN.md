@@ -14,7 +14,7 @@ dashboards (Toggl, RescueTime, WakaTime, Screen Time, Grafana).
 
 | Surface | How | Default scope |
 | --- | --- | --- |
-| Device page, Plugins tab | `registerPluginTab` on every `onDeviceRefreshEnd` (the tab DOM is wiped before each refresh) | that device, compact layout |
+| Device page, Plugins tab | `registerPluginTab` on every `onDeviceRefreshEnd` once the server has granted `view` for that device (the tab DOM is wiped before each refresh); never registered otherwise | that device, compact layout |
 | My Server, Plugins, Connection Stats | `hasAdminPanel: true`, `handleAdminReq` renders `views/admin.handlebars` by hand (not `res.render`, the views path is process-global) | all visible devices, full layout |
 | My Devices group action menu | extra entry like Quick Commands adds, opens the admin page with `#scope=group:<meshid>` | that group |
 
@@ -71,7 +71,6 @@ One Export button with a menu. Every item exports exactly the filtered view.
   `hook_setupHttpHandlers`, same permission check as the page)
 - Totals per bucket and type as CSV (client-side)
 - Sessions as JSON (server-streamed)
-- Send to Kimai (opens the block preview, section 4b)
 - Chart as PNG (canvas `toBlob`, 2x)
 - Print or save as PDF (print stylesheet, `window.print()`)
 - Copy link to this view
@@ -80,6 +79,8 @@ File name: `meshcentral-connectionstats_<scope>_<from>_<to>_<bucket>.csv`.
 ISO 8601 timestamps with offset, `duration_seconds` and `active_seconds`
 integers (active empty when not observable), `guest` column, first line a
 comment with filters, tz, user and plugin version. UTF-8 with BOM, RFC 4180.
+Text cells starting with `=`, `+`, `-`, `@`, tab or CR get a leading `'` so a
+spreadsheet cannot run a device or user name as a formula.
 
 ## 4. Capturing sessions
 
@@ -139,11 +140,12 @@ shown, nothing is trimmed from stored sessions.
   `{action:'plugin', plugin:'connectionstats', pluginaction:'beat', nodeid, kind}`.
   Only "still active" is sent, never the input.
 - Client start-up (1.0.2): MeshCentral runs `onWebUIStartupEnd` on page load,
-  before the websocket delivers `userinfo`, so the admin check cannot be made
-  there. The hook waits for `userinfo`, decides once, and only then installs
-  the listeners and the 5 s observe timer. Runs for every signed-in user (the
-  server matches a heartbeat to the sender's own session by user id); the tab
-  and Kimai controls stay site-admin only. Every function
+  before the websocket delivers `userinfo`, so nothing about the user can be
+  decided there. The hook waits for `userinfo`, decides once, and only then
+  installs the listeners and the 5 s observe timer. Runs for every signed-in
+  user (the server matches a heartbeat to the sender's own session by user id);
+  whether the device tab appears is decided by the permission check, not here.
+  Every function
   in `obj.exports` is serialised with `.toString()`, so none may call a
   helper defined outside it.
 - Server: heartbeats stored as `{sid, t}` next to the open session. On close,
@@ -159,35 +161,6 @@ shown, nothing is trimmed from stored sessions.
   (cannot separate injected admin input from the local user's).
 - Settings: activity tracking on/off, idle threshold minutes, heartbeat
   interval. Heartbeats follow the session retention.
-
-## 4b. Kimai integration (0.3.0)
-
-Implemented after review on 2026-09-07. See readme.md's Kimai section for setup,
-accounting behavior, recovery, and test instructions. This supersedes the original
-10-minute gap merging, automatic overlap trimming, and service-token proposal.
-
-- One administrator-configured HTTPS server, personal encrypted tokens, and
-  per-user ordered group/device/type mapping rules. Each remote account has one
-  MeshCentral owner. Guests and other users' sessions cannot be sent.
-- Connected time unions overlapping or adjacent same-destination intervals but
-  preserves all disconnected gaps. Different destinations require review.
-- Active time is sent after disconnect as a union of persisted activity windows (0.5.0).
-  Missing/legacy totals and uncertain restart data still require review when overlapping.
-- Editable manual preview, optional nightly sync at 02:00 in the account timezone,
-  and optional automatic live timers. Both automation modes default off.
-- Daily completed entries; live timers can cross midnight and split on closure.
-  Foreign timers are untouched. Uncertain end times require review.
-- A durable per-user index plus separate block documents in the common settings
-  store preserve identity across retention, retries, restarts, and all sync modes.
-  Persist operations before remote writes and reconcile uncertain responses using
-  stable description markers. Never blindly retry a create.
-- Preserve remote edits; user can keep the Kimai version or review a replacement.
-  Locked/exported entries are not overwritten. Remote deletions, changed membership,
-  and uncertain creates are surfaced for review.
-- Bearer authentication, certificate verification, no redirect following, encrypted
-  tokens with a separate 0600 key, user/domain scope checks and CSRF tokens for all
-  mutation endpoints. Read current account/timezone/tracking mode before syncing.
-- Service accounts, per-user servers and custom-field plugins remain deferred.
 
 ## 5. Data model and storage
 
@@ -216,18 +189,30 @@ Visibility: site admins see everything. Others see devices where
 `GetNodeRights` grants a remote-control right and only their own sessions
 unless they may manage users (`permissions.js`).
 
-Access (1.1.0): MeshCentral's plugin permission system, every default
-`denied`. Keys `view` (dashboard, device tab, exports) and `manage` (settings,
-imports, Kimai; also needs a MeshCentral administrator). Data passes through
-the plugin's HTTP handlers, so those are the enforcement points, with a thin
-`serveraction` gate in front of `_serveraction` for browser actions. The
+Access (1.1.0, hardened in 1.1.1): MeshCentral's plugin permission system,
+every default `denied`. Keys `view` (dashboard, device tab, exports) and
+`manage` (settings, imports, uploads, retention sweep; also needs a
+MeshCentral administrator). MeshCentral only authenticates plugin requests, so
+the plugin's HTTP handlers are the enforcement points; `serveraction` accepts
+only `checkAccess` and the input heartbeats. A request carries one scope
+(`all`, `mesh:<id>` or `node:<id>`, normalised by `normScope`) and both the
+permission check (`scopeContext`) and the data filter (`permissions.js`) are
+derived from it, so a grant at device level cannot widen into `all`. The
+device tab page uses `nodeContext` (the `nodeid` parameter).
+Settings-page changes need `X-CS-CSRF`, an HMAC of the user id under a
+per-process key that `handleAdminReq` puts in the boot data of the settings page
+only. `sendAccess` resolves the device group
+on the server and fails closed. The
 decision is `canUse(user, key, {nodeid, meshid})`, which finds the call shape
 of `getAccessPermissions` (plugin name first on 1.3.1), accepts a checker or an
 object, fails closed and logs each decision. The page shell and static files use
 "view anywhere" (global, or any visible group or linked device); data endpoints
 check the scope they are asked for. Input heartbeats are ungated by design.
-The client asks `checkAccess` per device, re-checks every ~5 s while the tab is
-open, and only hides or stops things; it never grants.
+The client asks `checkAccess` per device and re-checks every ~5 s while the tab is
+open. The device tab is registered only after the answer says `view` is granted
+for that device, and removed (with its page, and the Plugins button when it was
+the only tab) when a later answer revokes it; the client only hides or stops
+things, it never grants.
 
 ## 6. Implementation recommendations
 
@@ -255,7 +240,6 @@ connectionstats.js         server_startup, HandleEvent, serveraction, handleAdmi
 db.js                      NeDB / Mongo store, indexes, retention, backfill
 aggregate.js               bucketing, boundary splitting, punchcard, previous period
 activity.js                heartbeat intake, idle-window union, viewer listeners
-kimai.js                   Kimai client, block builder, rules, scheduler, sync log
 export.js                  streaming CSV / JSON route
 views/admin.handlebars     dashboard and settings page
 public/chart.umd.js        vendored Chart.js 4
@@ -275,9 +259,6 @@ readme.md, changelog.md, LICENSE
    active; a Router session shows no data.
 6. Export: CSV, JSON, PNG, print, link.
 7. Backfill and settings.
-8. Kimai sync: connection, rules, blocks, preview, nightly sync, log. Proof:
-   two overlapping sessions on one server become one entry; a second sync
-   updates instead of duplicating; a locked entry is left alone.
 
 Decided 2026-09-07:
 
@@ -290,59 +271,8 @@ Decided 2026-09-07:
   into admin totals, show as "Guest: name" in the session list, and get a
   `guest` column in exports.
 
-## Kimai device controls (0.4.0)
+The Kimai integration (0.3.0 to 0.5.0) was removed in 2.0.0; readme.md lists what an upgrade leaves behind.
 
-Implemented from the approved [UX specification](docs/kimai-device-ux/design.md).
-The [interactive mockup](docs/kimai-device-ux/mockup.html) remains the design study.
-Device toolbars open a shared recording editor; disconnect review and the persistent
-inbox operate on the same allocations. Manual starts, contributor-specific stops,
-stop/resume gaps, reviewed destination changes, drafts and explicit exclusion are
-persisted separately from source sessions. Revision checks protect concurrent edits.
-
-`kimai-device.js` supplies allocation, coverage and review logic; the scoped
-`public/kimai-device.js` and `.css` supply the host-toolbar UI. Allocation documents
-and durable operation records share the supported settings stores, independently of
-session retention. All entry paths check coverage, including previously built
-previews. Account serialization, ownership checks and existing CSRF protection apply.
-
-Device-enabled profiles use the approved completed-entry fallback: live elapsed time
-is tracked locally because remote timer creation cannot atomically guarantee that
-another Kimai client's timer remains untouched. Existing owned remote timers are
-reconciled, while new completed entries use the shared synchronization ledger.
-Automation remains disabled by default; review defaults to always. See readme.md for
-migration behavior, recovery, setup and validation limits.
-
-
-### Recording review refinements (0.4.2)
-
-Personal prompt, presentation and minimum-duration defaults live on the Kimai
-settings page. Ordered rules override prompt/minimum independently; automatic
-recordings snapshot effective policies per source. Shared recordings apply the
-strictest review prompt. Short contributors receive durable exclusions and never
-fill a gap between remaining eligible intervals. Raw ConnectionStats sessions and
-already-exported Kimai entries are preserved.
-
-The inbox displays the effective draft and offers approval/discard with inline
-confirmation; flagged entries open the editor. Decisions return to the inbox.
-Remote-overlap feedback includes timestamps and rounding evidence, with a draft-only
-boundary adjustment requiring an explicit reviewed send. Standalone settings carry
-the originating theme and fall back to the stored MeshCentral/system preference.
-
-### Multi-type rules and concurrency (0.4.9)
-
-Rules persist a `types` array (empty means wildcard), with legacy `type` strings read compatibly. Group/device/type predicates remain conjunctive; selected types use membership and rule ordering stays first-match-wins. The editor uses labeled checkboxes rather than a native multi-select requiring modifier keys.
-
-Device toolbars scope status, clocks, popup selection, and quick stop by node and connection type. Only mapped sessions or open allocation contributors receive Kimai clocks; a closed contributor cannot inherit the status of a shared allocation still running elsewhere.
-
-After source lifecycle reconciliation, untouched automatic connected allocations are unioned transitively by project/activity/billable destination, including open-ended intervals. Merge preserves source membership, spans, strictest review policy and tags. Entries with drafts, errors or remote block history remain separate for review. Separate destinations retain overlap protection. Active totals remain unmergeable without event-level activity intervals; overlapping tracked sources require review instead of summation.
-
-
-### Durable active intervals (0.5.0)
+## Durable active intervals (0.5.0)
 
 The tracker stores canonical half-open millisecond intervals for heartbeat plus idle-timeout windows, clipped to the source connection. The idle timeout is captured with each heartbeat, so settings changes do not rewrite earlier activity. The session stores `activeIntervals` alongside the aggregate `active` total. Null means unavailable/legacy; an empty array means observed zero. The common document shape persists arrays in MongoDB/NeDB and the existing JSON document field in all SQL backends; no schema migration is needed. Source writes are serialized per session so an older activity flush cannot overwrite disconnect measurements. Crash-recovered open sessions remain truncated and are never treated as complete.
-
-New active allocations retain full source spans plus canonical activity windows. Same-destination allocations union intervals transitively when their source sessions overlap/abut; idle gaps are preserved. They wait while a same-destination contributing session remains open. Completed windows are normalized to whole-second boundaries and split at local midnight before sending. Destination overlap checks use actual windows, not the envelope containing idle gaps. Legacy totals cannot be reconstructed; they keep explicit duration review.
-
-Complete new active recordings automatically sync when their effective review policy is issues/never, independently of the connected-time live switch and nightly schedule. Always still requires review. Errors, drafts, unresolved remote operations, locks and uncertain contributors block automatic sending. Source membership and interval pieces are persisted before remote calls and share existing marker reconciliation. Precise standalone preview exports reserve exported windows rather than the entire source; remaining windows stay available without duplicating already-sent activity.
-
-Review UI distinguishes unique active duration and explains that editing envelope start/end replaces the measured windows with a user-reviewed continuous duration. Existing allocations with drafts or remote history are not silently regrouped.

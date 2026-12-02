@@ -10,13 +10,13 @@
 "use strict";
 
 const SITERIGHT_MANAGEUSERS = 0x00000002;
-const CACHE_MS = 60000;
+const CACHE_MS = 15000;   // how long a user's reachable devices are remembered: after a rights change the old answer lives at most this long
 
 function Permissions(meshServer) {
     var self = this;
     var cache = {};   // userid -> { t, scope }
 
-    self.isSiteAdmin = function (user) { return (user != null) && (user.siteadmin == 0xFFFFFFFF); };
+    self.isSiteAdmin = function (user) { return (user != null) && ((user.siteadmin >>> 0) === 0xFFFFFFFF); };
     self.canSeeOtherUsers = function (user) { return self.isSiteAdmin(user) || ((user != null) && ((user.siteadmin & SITERIGHT_MANAGEUSERS) != 0)); };
 
     // Promise<{ all, meshids, nodeids, userids }>; nodeids is the full list of visible nodes for
@@ -64,7 +64,6 @@ function Permissions(meshServer) {
         });
     };
 
-    self.invalidate = function (userid) { if (userid == null) cache = {}; else delete cache[userid]; };
 }
 
 module.exports = { Permissions: Permissions, SITERIGHT_MANAGEUSERS: SITERIGHT_MANAGEUSERS };

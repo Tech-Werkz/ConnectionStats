@@ -86,7 +86,12 @@ function runFile(ctx, file, opts) {
     .then(function () { st.phase = 'importing'; return importEvents(ctx, all, st, 'backup', records); })
     .then(function () { st.running = false; st.finishedAt = Date.now(); ctx.log('backup import ' + st.label + ': read ' + st.scanned + ' records, ' + st.relay + ' relay events, ' + st.found + ' sessions, imported ' + st.imported + ', skipped ' + st.skipped); return st; })
     .catch(function (e) { st.running = false; st.finishedAt = Date.now(); st.error = (e && e.message) || String(e); ctx.log('backup import error: ' + st.error); return st; })
-    .finally(function () { if (opts && opts.cleanup) { try { require('fs').unlinkSync(file); } catch (e) { } } });
+    .finally(function () {
+        if (!(opts && opts.cleanup)) return;
+        try { require('fs').unlinkSync(file); } catch (e) { }
+        // an uploaded file sits alone in its own private folder (see handleUpload): remove that too
+        try { var dir = require('path').dirname(file); if (/^csimport-/.test(require('path').basename(dir))) require('fs').rmSync(dir, { recursive: true, force: true }); } catch (e) { }
+    });
     return st;
 }
 
